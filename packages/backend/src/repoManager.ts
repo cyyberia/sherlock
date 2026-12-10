@@ -8,6 +8,7 @@ import { getRepoPath, getTokenFromConfig, measure, getShardPrefix } from "./util
 import { cloneRepository, fetchRepository, upsertGitConfig } from "./git.js";
 import { existsSync, readdirSync, promises } from 'fs';
 import { indexGitRepository } from "./zoekt.js";
+import { getReposToIndexFilter, getRetryDelayMs, MAX_INDEX_ATTEMPTS } from "./reindexPolicy.js";
 import { PromClient } from './promClient.js';
 import * as Sentry from "@sentry/node";
 
@@ -80,6 +81,16 @@ export class RepoManager implements IRepoManager {
     ///////////////////////////
 
     private async scheduleRepoIndexingBulk(repos: RepoWithConnections[]) {
+        // A timeout changes DB status without stopping the worker. Include queued jobs too,
+        // since a stalled worker can return its job to the queue. This also covers jobs
+        // created before queue deduplication was enabled.
+        const pendingJobs = await this.indexQueue.getJobs(['active', 'waiting', 'prioritized', 'delayed', 'waiting-children']);
+        const busyRepoIds = new Set(pendingJobs.map(job => job.data.repo.id));
+        repos = repos.filter(repo => !busyRepoIds.has(repo.id));
+        if (repos.length === 0) {
+            return;
+        }
+
         await this.db.$transaction(async (tx) => {
             await tx.repo.updateMany({
                 where: { id: { in: repos.map(repo => repo.id) } },
@@ -104,7 +115,9 @@ export class RepoManager implements IRepoManager {
                     name: 'repoIndexJob',
                     data: { repo },
                     opts: {
-                        priority: priority
+                        priority: priority,
+                        // Redis enforces this across concurrent schedulers until the job finishes.
+                        deduplication: { id: `repo-${repo.id}` },
                     }
                 })));
 
@@ -126,30 +139,7 @@ export class RepoManager implements IRepoManager {
     private async fetchAndScheduleRepoIndexing() {
         const thresholdDate = new Date(Date.now() - this.settings.reindexIntervalMs);
         const repos = await this.db.repo.findMany({
-            where: {
-                OR: [
-                    // "NEW" is really a misnomer here - it just means that the repo needs to be indexed
-                    // immediately. In most cases, this will be because the repo was just created and
-                    // is indeed "new". However, it could also be that a "retry" was requested on a failed
-                    // index. So, we don't want to block on the indexedAt timestamp here.
-                    {
-                        repoIndexingStatus: RepoIndexingStatus.NEW,
-                    },
-                    // When the repo has already been indexed, we only want to reindex if the reindexing
-                    // interval has elapsed (or if the date isn't set for some reason).
-                    {
-                        AND: [
-                            { repoIndexingStatus: RepoIndexingStatus.INDEXED },
-                            {
-                                OR: [
-                                    { indexedAt: null },
-                                    { indexedAt: { lt: thresholdDate } },
-                                ]
-                            }
-                        ]
-                    }
-                ]
-            },
+            where: getReposToIndexFilter(thresholdDate),
             include: {
                 connections: {
                     include: {
@@ -306,7 +296,7 @@ export class RepoManager implements IRepoManager {
 
         let stats;
         let attempts = 0;
-        const maxAttempts = 3;
+        const maxAttempts = MAX_INDEX_ATTEMPTS;
 
         while (attempts < maxAttempts) {
             try {
@@ -322,7 +312,7 @@ export class RepoManager implements IRepoManager {
                     throw error;
                 }
 
-                const sleepDuration = 5000 * Math.pow(2, attempts - 1);
+                const sleepDuration = getRetryDelayMs(attempts);
                 this.logger.error(`Failed to sync repository ${repo.id}, attempt ${attempts}/${maxAttempts}. Sleeping for ${sleepDuration / 1000}s... Error: ${error}`);
                 await new Promise(resolve => setTimeout(resolve, sleepDuration));
             }
@@ -516,8 +506,14 @@ export class RepoManager implements IRepoManager {
     private async scheduleRepoTimeoutsBulk(repos: Repo[]) {
         await this.db.$transaction(async (tx) => {
             await tx.repo.updateMany({
-                where: { id: { in: repos.map(repo => repo.id) } },
-                data: { repoIndexingStatus: RepoIndexingStatus.FAILED }
+                where: {
+                    id: { in: repos.map(repo => repo.id) },
+                    repoIndexingStatus: RepoIndexingStatus.INDEXING,
+                },
+                data: {
+                    repoIndexingStatus: RepoIndexingStatus.FAILED,
+                    indexedAt: new Date(),
+                }
             });
         });
     }
